@@ -1,0 +1,59 @@
+[package]
+name = "gtm-core"
+version = "0.3.0"
+edition = "2024"
+license = "GPL-3.0-only"
+description = "Shared core library for gtm (TUI) and gtmd (daemon)"
+repository = "https://github.com/craftty-org/gtm-core"
+homepage = "https://gtmd.dev"
+readme = "README.md"
+
+[features]
+default = []
+mpris = ["dep:zbus", "dep:zvariant"]
+pulseaudio = ["dep:pulseaudio"]
+debug-fail = ["dep:rustc-hash"]
+test-support = []
+
+[dependencies]
+ratatui = { version = "0.30", features = ["unstable-rendered-line-info"] }
+crossterm = { version = "0.28", features = ["bracketed-paste"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "sync", "time", "macros", "process", "io-std", "signal"] }
+clap = { version = "4", features = ["derive"] }
+clap_complete = "4"
+color-eyre = "0.6"
+image = "0.25"
+color-thief = "0.2"
+base64 = "0.22"
+sha2 = "0.10"
+serde = { version = "1", features = ["derive", "rc"] }
+serde_json = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+toml = "0.8"
+libc = "0.2"
+chrono = { version = "0.4", features = ["serde"] }
+rmp-serde = "1"
+thiserror = "2"
+async-trait = "0.1"
+keyring = "3"
+dirs = "5"
+rodio = { version = "0.22", default-features = false, features = ["playback", "symphonia-all"] }
+symphonia = { version = "0.6", default-features = false, features = ["all-codecs", "all-formats", "all-meta"] }
+symphonia-adapter-libopus = "0.3"
+fundsp = { version = "0.23", default-features = false, features = ["std"] }
+rustfft = "6"
+log = "0.4"
+tokio-util = "0.7"
+futures = "0.3"
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "blocking", "rustls-tls-native-roots"] }
+lru = "0.12"
+getrandom = "0.2"
+zbus = { version = "4", features = ["tokio"], optional = true }
+zvariant = { version = "4", optional = true }
+pulseaudio = { version = "0.3", optional = true }
+rustc-hash = { version = "2", optional = true }
+
+[dev-dependencies]
+bincode = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "time", "macros"] }
