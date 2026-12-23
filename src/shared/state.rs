@@ -166,15 +166,6 @@ pub struct DaemonState {
     #[serde(flatten)]
     pub audio: AudioSettings,
     pub scrobble: ScrobbleConfig,
-    #[serde(default)]
-    pub audio_levels: Vec<f32>,
-    /// Time-domain waveform ring (interleaved L/R pairs) broadcast for the
-    /// Wave/Stereo visualizer modes, plus whether the source is stereo.
-    /// Kept out of persistence: rebuilt fresh on every broadcast.
-    #[serde(default)]
-    pub wave_samples: Vec<f32>,
-    #[serde(default)]
-    pub wave_stereo: bool,
     /// Generic internet connectivity, with the time it was measured.
     ///
     /// Probed daemon-side with bounded requests through the same proxy-honouring

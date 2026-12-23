@@ -1,6 +1,6 @@
 [package]
 name = "gtm-core"
-version = "0.3.0"
+version = "0.3.8"
 edition = "2024"
 license = "GPL-3.0-only"
 description = "Shared core library for gtm (TUI) and gtmd (daemon)"
@@ -42,7 +42,6 @@ rodio = { version = "0.22", default-features = false, features = ["playback", "s
 symphonia = { version = "0.6", default-features = false, features = ["all-codecs", "all-formats", "all-meta"] }
 symphonia-adapter-libopus = "0.3"
 fundsp = { version = "0.23", default-features = false, features = ["std"] }
-rustfft = "6"
 log = "0.4"
 tokio-util = "0.7"
 futures = "0.3"

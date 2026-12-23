@@ -51,9 +51,6 @@ impl DaemonState {
             sleep_timer: None,
             audio: AudioSettings::default(),
             scrobble: ScrobbleConfig::default(),
-            audio_levels: Vec::new(),
-            wave_samples: Vec::new(),
-            wave_stereo: false,
             radio_history: Vec::new(),
             network_reading: Default::default(),
         }

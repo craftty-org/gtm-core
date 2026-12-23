@@ -22,7 +22,6 @@ use crate::audio::decoder::DecodeThread;
 use crate::audio::eq::{EqGains, EqSource, PreGain, ReverbSource};
 use crate::audio::mono::MonoSource;
 use crate::audio::symphonia::{StreamingReopen, SymphoniaSource};
-use crate::audio::wave::{WAVEFORM_FRESHNESS, WaveformShared};
 use crate::shared::global::{EqPreset, ReverbConfig};
 use crate::shared::log::log_vars;
 use crate::shared::{MAX_VOLUME, volume_ratio};
@@ -111,14 +110,6 @@ pub trait Mixer: Send + Sync {
     fn drop_active(&mut self);
     fn poll(&mut self) -> AudioResult<Option<AudioEvent>>;
     fn current_peak_level(&self) -> f32;
-    fn current_spectrum(&self) -> Vec<f32>;
-
-    /// Latest time-domain waveform ring plus whether the source is stereo.
-    /// Returns `(samples, stereo)`; empty when nothing fresh has been
-    /// captured (paused/stopped) so visualizers decay to rest.
-    fn current_waveform(&self) -> (Vec<f32>, bool) {
-        (Vec::new(), false)
-    }
 
     // ─── EQ / Reverb ───
     fn set_eq_preset(&self, preset: &EqPreset);
@@ -151,9 +142,6 @@ pub trait Mixer: Send + Sync {
         false
     }
 
-    /// Enable or disable spectrum/waveform analysis work for active streams.
-    /// Disabling saves CPU when no client needs visualizer data.
-    fn set_visualizer_enabled(&self, _enabled: bool) {}
 }
 
 pub struct AudioMixer {
@@ -192,12 +180,6 @@ pub struct AudioMixer {
     pause_dry_gain: Arc<AtomicU32>,
     pause_tail_active: Arc<AtomicBool>,
     pause_tail_started: Option<Instant>,
-    // ─── Spectrum ───
-    spectrum: Arc<Mutex<Vec<f32>>>,
-    // ─── Waveform (Wave/Stereo visualizer modes) ───
-    wave: WaveformShared,
-    // ─── Visualizer gating ───
-    visualizer_enabled: Arc<AtomicBool>,
     // ─── Mono downmix ───
     mono: Arc<AtomicBool>,
     // Track if this is the first track (for prebuffer optimization)
@@ -209,16 +191,6 @@ const UNDERFLOW_GRACE: Duration = Duration::from_millis(30);
 struct MixerDeviceSink(rodio::MixerDeviceSink);
 
 impl Mixer for AudioMixer {
-    fn set_visualizer_enabled(&self, enabled: bool) {
-        self.visualizer_enabled.store(enabled, Ordering::Relaxed);
-        if let Some(c) = &self.active_control {
-            c.visualizer_enabled.store(enabled, Ordering::Relaxed);
-        }
-        if let Some(c) = &self.standby_control {
-            c.visualizer_enabled.store(enabled, Ordering::Relaxed);
-        }
-    }
-
     fn load_active(&mut self, path: &str, start_pos: f64) -> AudioResult<()> {
         self.load_active(path, start_pos)
     }
@@ -386,12 +358,6 @@ impl Mixer for AudioMixer {
 
         self.volume.load(Ordering::SeqCst) as f32 / MAX_VOLUME as f32
     }
-    fn current_spectrum(&self) -> Vec<f32> {
-        self.spectrum.lock().unwrap().clone()
-    }
-    fn current_waveform(&self) -> (Vec<f32>, bool) {
-        self.wave.snapshot(WAVEFORM_FRESHNESS)
-    }
 }
 
 impl AudioMixer {
@@ -461,9 +427,6 @@ impl AudioMixer {
             pause_dry_gain: Arc::new(AtomicU32::new(1.0f32.to_bits())),
             pause_tail_active: Arc::new(AtomicBool::new(false)),
             pause_tail_started: None,
-            spectrum: Arc::new(Mutex::new(Vec::new())),
-            wave: WaveformShared::default(),
-            visualizer_enabled: Arc::new(AtomicBool::new(true)),
             mono: Arc::new(AtomicBool::new(false)),
             first_track: true,
         })
@@ -578,9 +541,6 @@ impl AudioMixer {
         reverb_room_size: &Arc<Mutex<f32>>,
         pause_dry_gain: &Arc<AtomicU32>,
         pause_tail_active: &Arc<AtomicBool>,
-        spectrum: &Arc<Mutex<Vec<f32>>>,
-        wave: &WaveformShared,
-        visualizer_enabled: &Arc<AtomicBool>,
         prebuffer_samples: usize,
     ) -> AudioResult<(
         Arc<DecodeControl>,
@@ -588,10 +548,6 @@ impl AudioMixer {
         std::thread::JoinHandle<()>,
     )> {
         let control = Arc::new(DecodeControl::new());
-        control.visualizer_enabled.store(
-            visualizer_enabled.load(Ordering::Relaxed),
-            Ordering::Relaxed,
-        );
         let shared = Arc::new(RingBufferInner::new(BUFFER_CAPACITY_SAMPLES));
 
         let thread = DecodeThread::new(
@@ -605,8 +561,6 @@ impl AudioMixer {
             reverb_room_size.clone(),
             pause_dry_gain.clone(),
             pause_tail_active.clone(),
-            spectrum.clone(),
-            wave.clone(),
             prebuffer_samples,
         );
         let handle = thread.spawn().map_err(AudioError::DecodeError)?;
@@ -655,9 +609,6 @@ impl AudioMixer {
             &self.reverb_room_size,
             &self.pause_dry_gain,
             &self.pause_tail_active,
-            &self.spectrum,
-            &self.wave,
-            &self.visualizer_enabled,
             prebuffer,
         )?;
 
@@ -722,19 +673,12 @@ impl AudioMixer {
         reverb_room_size: &Arc<Mutex<f32>>,
         pause_dry_gain: &Arc<AtomicU32>,
         pause_tail_active: &Arc<AtomicBool>,
-        spectrum: &Arc<Mutex<Vec<f32>>>,
-        wave: &WaveformShared,
-        visualizer_enabled: &Arc<AtomicBool>,
     ) -> AudioResult<(
         Arc<DecodeControl>,
         RingBufferSource,
         std::thread::JoinHandle<()>,
     )> {
         let control = Arc::new(DecodeControl::new());
-        control.visualizer_enabled.store(
-            visualizer_enabled.load(Ordering::Relaxed),
-            Ordering::Relaxed,
-        );
         let shared = Arc::new(RingBufferInner::new(BUFFER_CAPACITY_SAMPLES));
 
         let thread = DecodeThread::new_reader(
@@ -749,8 +693,6 @@ impl AudioMixer {
             reverb_room_size.clone(),
             pause_dry_gain.clone(),
             pause_tail_active.clone(),
-            spectrum.clone(),
-            wave.clone(),
             PREBUFFER_SAMPLES,
         );
         let handle = thread.spawn().map_err(AudioError::DecodeError)?;
@@ -808,9 +750,6 @@ impl AudioMixer {
             &self.reverb_room_size,
             &self.pause_dry_gain,
             &self.pause_tail_active,
-            &self.spectrum,
-            &self.wave,
-            &self.visualizer_enabled,
         )?;
 
         self.cancel_crossfade();
@@ -881,9 +820,6 @@ impl AudioMixer {
             &self.reverb_room_size,
             &self.pause_dry_gain,
             &self.pause_tail_active,
-            &self.spectrum,
-            &self.wave,
-            &self.visualizer_enabled,
         )?;
 
         self.cancel_crossfade();
@@ -937,19 +873,12 @@ impl AudioMixer {
         reverb_room_size: &Arc<Mutex<f32>>,
         pause_dry_gain: &Arc<AtomicU32>,
         pause_tail_active: &Arc<AtomicBool>,
-        spectrum: &Arc<Mutex<Vec<f32>>>,
-        wave: &WaveformShared,
-        visualizer_enabled: &Arc<AtomicBool>,
     ) -> AudioResult<(
         Arc<DecodeControl>,
         RingBufferSource,
         std::thread::JoinHandle<()>,
     )> {
         let control = Arc::new(DecodeControl::new());
-        control.visualizer_enabled.store(
-            visualizer_enabled.load(Ordering::Relaxed),
-            Ordering::Relaxed,
-        );
         let shared = Arc::new(RingBufferInner::new(BUFFER_CAPACITY_SAMPLES));
 
         let thread = DecodeThread::new_stream(
@@ -963,8 +892,6 @@ impl AudioMixer {
             reverb_room_size.clone(),
             pause_dry_gain.clone(),
             pause_tail_active.clone(),
-            spectrum.clone(),
-            wave.clone(),
             PREBUFFER_SAMPLES_REDUCED,
         );
         let handle = thread.spawn().map_err(AudioError::DecodeError)?;
@@ -1019,9 +946,6 @@ impl AudioMixer {
             &self.reverb_room_size,
             &self.pause_dry_gain,
             &self.pause_tail_active,
-            &self.spectrum,
-            &self.wave,
-            &self.visualizer_enabled,
             PREBUFFER_SAMPLES_REDUCED,
         )?;
 
@@ -1058,9 +982,6 @@ impl AudioMixer {
             &self.reverb_room_size,
             &self.pause_dry_gain,
             &self.pause_tail_active,
-            &self.spectrum,
-            &self.wave,
-            &self.visualizer_enabled,
         )?;
 
         self.standby().append(self.apply_mono(Box::new(source)));

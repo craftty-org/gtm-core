@@ -20,7 +20,6 @@ use crate::shared::log::log_vars;
 use crate::audio::buffer::{DecodeControl, SharedRingBuffer};
 use crate::audio::eq::{EqGains, PreGain};
 use crate::audio::symphonia::{StreamingReopen, SymphoniaSource};
-use crate::audio::wave::{WAVEFORM_DECIM, WaveformShared};
 
 // ---------------------------------------------------------------------------
 // EQ helpers (moved from eq.rs EqSource: processing on decode thread)
@@ -65,105 +64,6 @@ impl ReverbState {
         (self.reverb)(left, right)
     }
 }
-
-// ---------------------------------------------------------------------------
-// Spectrum analysis: Hann-windowed FFT with log-spaced bands for visualizer
-// ---------------------------------------------------------------------------
-
-use rustfft::FftPlanner;
-use rustfft::num_complex::Complex;
-
-/// Number of visualizer bands published to the UI.
-pub const SPECTRUM_BINS: usize = 64;
-/// FFT size: 2048 samples ≈ 46 ms at 44.1 kHz — enough resolution to
-/// separate low-frequency content without adding perceptible latency.
-const FFT_SIZE: usize = 2048;
-/// Analyzed frequency range; below ~30 Hz only rumble lives, above ~16 kHz
-/// there is rarely musical energy worth a bar.
-const MIN_FREQ: f32 = 30.0;
-const MAX_FREQ: f32 = 16_000.0;
-/// Full-scale sine reference and noise floor for dB normalization.
-const DB_RANGE: f32 = 70.0;
-
-/// Incremental FFT spectrum analyzer fed single mono samples from a decode
-/// or streaming source.  Once per [`FFT_SIZE`] samples it publishes
-/// `SPECTRUM_BINS` log-spaced magnitudes normalized to `[0, 1]`.
-pub struct SpectrumAnalyzer {
-    fft: std::sync::Arc<dyn rustfft::Fft<f32>>,
-    window: Vec<f32>,
-    hann: Vec<f32>,
-    scratch: Vec<Complex<f32>>,
-    /// Precomputed band edges as FFT bin indices (`band_edges[b]..=band_edges[b+1]`).
-    band_edges: [usize; SPECTRUM_BINS + 1],
-}
-
-impl SpectrumAnalyzer {
-    pub fn new(sample_rate: f32) -> Self {
-        let mut planner = FftPlanner::<f32>::new();
-        let fft = planner.plan_fft_forward(FFT_SIZE);
-        let hann: Vec<f32> = (0..FFT_SIZE)
-            .map(|i| 0.5 * (1.0 - (2.0 * std::f32::consts::PI * i as f32 / FFT_SIZE as f32).cos()))
-            .collect();
-        // Log-spaced band edges clamped to the valid Nyquist range.
-        let nyquist = sample_rate * 0.5;
-        let max_freq = MAX_FREQ.min(nyquist);
-        let mut band_edges = [0usize; SPECTRUM_BINS + 1];
-        for (b, edge) in band_edges.iter_mut().enumerate() {
-            let t = b as f32 / SPECTRUM_BINS as f32;
-            let freq = MIN_FREQ * (max_freq / MIN_FREQ).powf(t);
-            let bin = ((freq / sample_rate) * FFT_SIZE as f32) as usize;
-            *edge = std::cmp::Ord::min(bin, FFT_SIZE / 2);
-        }
-        // Ensure strictly non-decreasing edges so every band covers ≥1 bin.
-        for b in 1..=SPECTRUM_BINS {
-            if band_edges[b] <= band_edges[b - 1] {
-                band_edges[b] = band_edges[b - 1] + 1;
-            }
-        }
-        Self {
-            fft,
-            window: Vec::with_capacity(FFT_SIZE),
-            hann,
-            scratch: vec![Complex::new(0.0, 0.0); FFT_SIZE],
-            band_edges,
-        }
-    }
-
-    /// Feed one sample; when the internal window fills, writes fresh band
-    /// magnitudes into `out` and returns true.
-    pub fn push(&mut self, sample: f32, out: &mut [f32]) -> bool {
-        self.window.push(sample);
-        if self.window.len() < FFT_SIZE {
-            return false;
-        }
-        for (i, s) in self.window.iter().enumerate() {
-            self.scratch[i] = Complex::new(s * self.hann[i], 0.0);
-        }
-        self.fft.process(&mut self.scratch);
-
-        // Coherent gain of the Hann window, used to scale bins back to
-        // amplitude units.
-        let gain_inv = 2.0 / self.hann.iter().sum::<f32>();
-        for (band, slot) in out.iter_mut().enumerate() {
-            let lo = self.band_edges[band];
-            let hi = std::cmp::Ord::min(self.band_edges[band + 1], FFT_SIZE / 2);
-            let peak = self.scratch[lo..std::cmp::Ord::max(hi, lo + 1)]
-                .iter()
-                .map(|c| c.norm())
-                .fold(0.0f32, f32::max)
-                * gain_inv;
-            // dB scale with floor: quiet but nonzero beats a dead bar grid.
-            let db = 20.0 * peak.max(1e-9).log10();
-            *slot = ((db + DB_RANGE) / DB_RANGE).clamp(0.0, 1.0);
-        }
-        self.window.clear();
-        true
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Thread priority: protect the decode thread from CPU-bound siblings
-// ---------------------------------------------------------------------------
 
 /// Best-effort bump of the current thread above the CFS default so a busy
 /// desktop (rendering, builds, the network stack) can't preempt decoding.
@@ -222,8 +122,6 @@ pub struct DecodeThread {
     reverb_room_size: Arc<Mutex<f32>>,
     pause_dry_gain: Arc<AtomicU32>,
     pause_tail_active: Arc<AtomicBool>,
-    spectrum: Arc<Mutex<Vec<f32>>>,
-    wave: WaveformShared,
     prebuffer_samples: usize,
 }
 
@@ -262,8 +160,6 @@ impl DecodeThread {
         reverb_room_size: Arc<Mutex<f32>>,
         pause_dry_gain: Arc<AtomicU32>,
         pause_tail_active: Arc<AtomicBool>,
-        spectrum: Arc<Mutex<Vec<f32>>>,
-        wave: WaveformShared,
         prebuffer_samples: usize,
     ) -> Self {
         Self {
@@ -277,8 +173,6 @@ impl DecodeThread {
             reverb_room_size,
             pause_dry_gain,
             pause_tail_active,
-            spectrum,
-            wave,
             prebuffer_samples,
         }
     }
@@ -300,8 +194,6 @@ impl DecodeThread {
         reverb_room_size: Arc<Mutex<f32>>,
         pause_dry_gain: Arc<AtomicU32>,
         pause_tail_active: Arc<AtomicBool>,
-        spectrum: Arc<Mutex<Vec<f32>>>,
-        wave: WaveformShared,
         prebuffer_samples: usize,
     ) -> Self {
         Self {
@@ -318,8 +210,6 @@ impl DecodeThread {
             reverb_room_size,
             pause_dry_gain,
             pause_tail_active,
-            spectrum,
-            wave,
             prebuffer_samples,
         }
     }
@@ -342,8 +232,6 @@ impl DecodeThread {
         reverb_room_size: Arc<Mutex<f32>>,
         pause_dry_gain: Arc<AtomicU32>,
         pause_tail_active: Arc<AtomicBool>,
-        spectrum: Arc<Mutex<Vec<f32>>>,
-        wave: WaveformShared,
         prebuffer_samples: usize,
     ) -> Self {
         Self {
@@ -357,8 +245,6 @@ impl DecodeThread {
             reverb_room_size,
             pause_dry_gain,
             pause_tail_active,
-            spectrum,
-            wave,
             prebuffer_samples,
         }
     }
@@ -436,7 +322,6 @@ impl DecodeThread {
 
             let sr = raw.sample_rate().get() as f64;
             let channels = raw.channels().get();
-            self.wave.set_stereo(channels > 1);
 
             // Store channel/rate info for RingBufferSource
             self.control.sample_rate.store(sr as u32, Ordering::Relaxed);
@@ -463,20 +348,6 @@ impl DecodeThread {
 
             let mut sample_count: usize = 0;
             let mut prebuffered = false;
-            // Downsample 4:1 before the FFT: musical content above ~5.5 kHz
-            // (at 44.1 kHz) is negligible for visualization and this keeps the
-            // analyzer cost tiny on the decode thread.
-            const SPECTRUM_DECIMATION: usize = 4;
-            let decimated_sr = (sr as f32 / SPECTRUM_DECIMATION as f32).max(1.0);
-            let mut spectrum_analyzer = SpectrumAnalyzer::new(decimated_sr);
-            let mut spectrum_frame = vec![0.0f32; SPECTRUM_BINS];
-            let mut spectrum_count: usize = 0;
-
-            // Waveform capture state: a decimated interleaved L/R ring for
-            // the Wave/Stereo visualizer modes, rebuilt on every open.
-            let mut wave_left: Option<f32> = None;
-            let mut wave_frames: usize = 0;
-            self.wave.clear();
 
             // Decode loop: read from SymphoniaSource, process, write to ring buffer
             // Use an explicit loop over the iterator so we can check seek/running flags.
@@ -694,43 +565,6 @@ impl DecodeThread {
                 );
                 sample_count += 1;
 
-                let visualizer_on = self.control.visualizer_enabled.load(Ordering::Relaxed);
-                // Accumulate (decimated) samples for spectrum analysis.
-                if visualizer_on {
-                    if spectrum_count.is_multiple_of(SPECTRUM_DECIMATION)
-                        && spectrum_analyzer.push(final_sample, &mut spectrum_frame)
-                        && let Ok(mut spec) = self.spectrum.lock()
-                    {
-                        spec.clear();
-                        spec.extend_from_slice(&spectrum_frame);
-                    }
-                    spectrum_count += 1;
-
-                    // Tap a decimated interleaved L/R ring for the Wave/Stereo
-                    // visualizer modes. Reverb's stereo pair path (which reads
-                    // ahead and `continue`s) never reaches this tap; those frames
-                    // simply don't contribute, matching the spectrum behaviour.
-                    let is_left = channels == 1 || (sample_count - 1).is_multiple_of(2);
-                    let pair = if channels == 1 {
-                        Some((final_sample, final_sample))
-                    } else if is_left {
-                        wave_left = Some(final_sample);
-                        None
-                    } else {
-                        wave_left.take().map(|l| (l, final_sample))
-                    };
-                    if let Some((l, r)) = pair {
-                        wave_frames += 1;
-                        if wave_frames.is_multiple_of(WAVEFORM_DECIM) {
-                            self.wave.push_frame(l, r);
-                        }
-                    }
-                } else {
-                    spectrum_count = 0;
-                    wave_left = None;
-                    wave_frames = 0;
-                }
-
                 prebuffer_check(
                     &self.shared,
                     &self.control,
@@ -760,38 +594,3 @@ fn prebuffer_check(
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn log_bands_cover() {
-        let a = SpectrumAnalyzer::new(44_100.0);
-        for b in 0..SPECTRUM_BINS {
-            assert!(a.band_edges[b + 1] > a.band_edges[b]);
-        }
-    }
-
-    #[test]
-    fn sine_energy_band() {
-        let sr = 44_100.0;
-        let freq = 440.0f32;
-        let mut a = SpectrumAnalyzer::new(sr);
-        let mut out = vec![0.0f32; SPECTRUM_BINS];
-        for i in 0..FFT_SIZE {
-            let s = (2.0 * std::f32::consts::PI * freq * i as f32 / sr).sin();
-            a.push(s, &mut out);
-        }
-        let expected_bin = (freq / sr * FFT_SIZE as f32) as usize;
-        let peak_band = (0..SPECTRUM_BINS)
-            .max_by(|x, y| out[*x].total_cmp(&out[*y]))
-            .unwrap();
-        let lo = a.band_edges[peak_band];
-        let hi = a.band_edges[peak_band + 1];
-        assert!(
-            lo <= expected_bin && expected_bin < hi,
-            "440 Hz energy in bins {lo}..{hi}, expected {expected_bin}"
-        );
-        assert!(out[peak_band] > 0.5, "peak magnitude too small");
-    }
-}
